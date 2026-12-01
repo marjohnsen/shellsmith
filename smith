@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# smith - run a profile's setup scripts in dependency order.
+#
+# Layout:
+#   profiles/<profile>/<script>.sh   setup scripts; optional "# deps: a b" line
+#   dotfiles/<app>/                  configs shared by all profiles
+#   tools/                           helpers the scripts can source
+
+set -euo pipefail
+
+# Locate the repo, following symlinks (e.g. /usr/local/bin/smith).
+src="${BASH_SOURCE[0]}"
+while [[ -L $src ]]; do
+  dir="$(cd "$(dirname "$src")" && pwd -P)"
+  src="$(readlink "$src")"
+  [[ $src == /* ]] || src="$dir/$src"
+done
+SMITH_ROOT="$(cd "$(dirname "$src")" && pwd -P)"
+export SMITH_ROOT
+export SMITH_TOOLS="$SMITH_ROOT/tools"
+export SMITH_DOTFILES="$SMITH_ROOT/dotfiles"
+
+die() {
+  echo "smith: $*" >&2
+  exit 1
+}
+
+# Print the script names in a profile directory.
+list() {
+  local f
+  for f in "$1"/*.sh; do
+    [[ -e $f ]] && basename "$f" .sh
+  done
+  return 0
+}
+
+usage() {
+  local p
+  echo "Usage: smith <profile> [script...]"
+  echo
+  echo "Runs the given scripts (default: all) and their dependencies, in order."
+  echo
+  echo "Profiles:"
+  for p in "$SMITH_ROOT"/profiles/*/; do
+    [[ -d $p ]] && echo "  $(basename "$p"): $(list "$p" | tr '\n' ' ')"
+  done
+  return 0
+}
+
+# Depth-first walk that appends a script to $order after its dependencies.
+order=""
+visiting=""
+resolve() {
+  local app=$1 dep
+  [[ " $order " != *" $app "* ]] || return 0
+  [[ " $visiting " != *" $app "* ]] || die "dependency cycle at '$app'"
+  [[ -f $profile/$app.sh ]] || die "no script '$app' in profile '$name'"
+  visiting="$visiting $app"
+  for dep in $(sed -n 's/^# deps://p' "$profile/$app.sh"); do
+    resolve "$dep"
+  done
+  order="$order $app"
+}
+
+case "${1:-help}" in
+help | -h | --help)
+  usage
+  exit 0
+  ;;
+esac
+
+name=$1
+shift
+profile="$SMITH_ROOT/profiles/$name"
+[[ -d $profile ]] || die "unknown profile '$name'"
+
+# shellcheck disable=SC2046
+(($#)) || set -- $(list "$profile")
+(($#)) || die "profile '$name' has no scripts"
+
+for app in "$@"; do
+  resolve "$app"
+done
+
+echo "Run order:$order"
+read -r -p "Proceed? [y/N] " answer || true
+[[ ${answer:-} =~ ^[Yy] ]] || die "aborted"
+
+for app in $order; do
+  printf '\n\033[1;34m==> %s\033[0m\n' "$app"
+  bash -e "$profile/$app.sh" || die "'$app' failed"
+  printf '\033[1;32m✔ %s\033[0m\n' "$app"
+done
